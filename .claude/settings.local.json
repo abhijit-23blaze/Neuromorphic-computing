@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(Get-ChildItem -Path \"D:\\\\HCI-lab\\\\MSA\\\\Spiking-Wavelet-Transformer\" -Recurse -Force)",
+      "Bash(Select-Object FullName)",
+      "Bash(ConvertTo-Csv -NoTypeInformation)",
+      "Bash(Out-String)",
+      "Bash(python -c ' *)",
+      "Bash(where python *)",
+      "Bash(conda info *)",
+      "Read(//c/Users/abhij/anaconda3/**)",
+      "Read(//c/Users/abhij/miniconda3/**)",
+      "Read(//c/ProgramData/anaconda3/**)",
+      "PowerShell(Get-Command *)",
+      "PowerShell(Get-ChildItem \"C:\\\\Users\\\\abhij\" -Directory | Where-Object {$_.Name -match \"conda|python|venv|env\"} | Select-Object FullName)",
+      "Bash(/c/Users/Admin/anaconda3/python.exe --version)",
+      "Bash(/c/Users/Admin/anaconda3/python.exe -c \"import torch; print\\('torch', torch.__version__\\); import mne; print\\('mne', mne.__version__\\)\")",
+      "Bash(/c/Users/Admin/anaconda3/envs/isl_env/python.exe *)",
+      "Bash(echo \"exit: $?\")",
+      "Bash(/c/Users/Admin/anaconda3/envs/isl_env/Scripts/pip.exe install *)",
+      "Bash(grep -v \"^\\\\s*$\")",
+      "Bash(grep -v \"^W0\\\\|WON'T CONVERT\\\\|due to:\\\\|Traceback\\\\|File \\\\\"\\\\|subprocess\\\\.\\\\|check_output\\\\|check_call\\\\|TORCH_LOGS\\\\|Popen\\\\|_execute\\\\|site-packages\\\\|^\\\\s*$\")",
+      "Bash(C:\\\\Users\\\\Admin\\\\anaconda3\\\\envs\\\\isl_env\\\\python.exe -m pip install PyWavelets -q)",
+      "Bash(C:\\\\Users\\\\Admin\\\\anaconda3\\\\envs\\\\isl_env\\\\python.exe -c \"import pywt; import numpy as np; sig = np.random.randn\\(1000\\); scales = np.geomspace\\(1, 64, 64\\); coef, freqs = pywt.cwt\\(sig, scales, 'cmor1.5-1.0', sampling_period=1/250\\); print\\('CWT output shape:', coef.shape, '  freqs range:', freqs[-1], '-', freqs[0]\\)\")",
+      "PowerShell(& \"C:\\\\Users\\\\Admin\\\\anaconda3\\\\envs\\\\isl_env\\\\python.exe\" -m pip install PyWavelets -q; & \"C:\\\\Users\\\\Admin\\\\anaconda3\\\\envs\\\\isl_env\\\\python.exe\" -c \"import pywt; import numpy as np; sig = np.random.randn\\(1000\\); scales = np.geomspace\\(1, 64, 64\\); coef, freqs = pywt.cwt\\(sig, scales, 'cmor1.5-1.0', sampling_period=1/250\\); print\\('CWT output shape:', coef.shape, '  freqs range:', round\\(freqs[-1],2\\), '-', round\\(freqs[0],2\\), 'Hz'\\)\")"
+    ]
+  }
+}
