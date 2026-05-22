@@ -45,7 +45,8 @@
       "Bash(conda run *)",
       "Bash(pip install *)",
       "PowerShell(pip install *)",
-      "Bash(/c/ProgramData/miniconda3/envs/isl_env/python.exe *)"
+      "Bash(/c/ProgramData/miniconda3/envs/isl_env/python.exe *)",
+      "PowerShell(python -c \"import ast; ast.parse\\(open\\(r'D:\\\\HCI-lab\\\\MSA\\\\Spiking-Wavelet-Transformer\\\\train_memristor_snn.py'\\).read\\(\\)\\); print\\('Syntax OK'\\)\")"
     ]
   }
 }

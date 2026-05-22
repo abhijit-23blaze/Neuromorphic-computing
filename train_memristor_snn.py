@@ -59,6 +59,12 @@ import csv
 import warnings
 import argparse
 import numpy as np
+
+# Must be set before torch is imported — disables dynamo/inductor JIT
+# which fails on Windows without a C++ compiler (haar_1d_matrix in SWformer)
+os.environ["TORCH_COMPILE_DISABLE"] = "1"
+os.environ["TORCHDYNAMO_DISABLE"]   = "1"
+
 import torch
 import torch.nn as nn
 from torch import optim
@@ -67,7 +73,11 @@ from torchvision import datasets, transforms
 from sklearn.metrics import accuracy_score, cohen_kappa_score
 
 warnings.filterwarnings("ignore")
-os.environ["TORCH_COMPILE_DISABLE"] = "1"
+torch._dynamo.config.suppress_errors = True
+torch._dynamo.config.disable        = True
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(SCRIPT_DIR, "cifar10-100"))
 
 try:
     from spikingjelly.clock_driven import neuron as sj_neuron
@@ -79,90 +89,168 @@ except ImportError:
     print("[error] spikingjelly not installed. Run: pip install spikingjelly")
     sys.exit(1)
 
+try:
+    from model import SWformer
+    SWF_OK = True
+except Exception as _e:
+    SWF_OK = False
+    print(f"[warn] SWformer unavailable: {_e}")
+
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # ─── Defaults (all overrideable via CLI) ─────────────────────────────────────
 N_HIDDEN   = 800     # Paper 2: 800 hidden neurons
 T_STEPS    = 16      # time steps (rate coding)
-EPOCHS     = 50      # training epochs
-FT_EPOCHS  = 20      # QAT fine-tune epochs (only if quantized acc < target)
+EPOCHS     = 100     # training epochs
 BATCH_SIZE = 256
 LR_START   = 1e-3    # Paper 2, Eq.9
 LR_END     = 1e-6    # Paper 2, Eq.9
 N_BITS     = 4       # fallback uniform quantization
 SAVE_EVERY = 5
-TARGET_ACC = 0.90    # trigger QAT fine-tune if quantized acc drops below this
 
 
 # =============================================================================
 # Memristor data loading
 # =============================================================================
 
-def load_memristor_levels(csv_path, pot_col=None, dep_col=None):
+def _read_file_to_df(path):
     """
-    Parse measured P/D conductance data from a CSV file.
+    Load a CSV or Excel file into a DataFrame using whatever is available.
+    Tries pandas first (handles both formats), falls back to openpyxl for xlsx.
+    """
+    ext = os.path.splitext(path)[1].lower()
+
+    # Try pandas (works for both .csv and .xlsx if openpyxl is installed)
+    try:
+        import pandas as pd
+        if ext in ('.xlsx', '.xls'):
+            return pd.read_excel(path, engine='openpyxl')
+        else:
+            return pd.read_csv(path)
+    except ImportError:
+        pass
+
+    # Fallback for xlsx without pandas: openpyxl -> hand-build a dict
+    if ext in ('.xlsx', '.xls'):
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            ws = wb.active
+            rows = list(ws.iter_rows(values_only=True))
+            headers = [str(c) if c is not None else f"col_{i}"
+                       for i, c in enumerate(rows[0])]
+            data = {h: [] for h in headers}
+            for row in rows[1:]:
+                for h, val in zip(headers, row):
+                    data[h].append(val)
+            # Minimal DataFrame-like class
+            class _DF:
+                def __init__(self, d): self.columns = list(d.keys()); self._d = d
+                def __contains__(self, k): return k in self._d
+                def __getitem__(self, k):
+                    class _Col:
+                        def __init__(s, v): s._v = v
+                        def dropna(s):
+                            class _R:
+                                def __init__(r, v): r._v = v
+                                @property
+                                def values(r):
+                                    return np.array([x for x in r._v if x is not None],
+                                                    dtype=float)
+                            return _R([x for x in s._v if x is not None])
+                    return _Col(self._d[k])
+                def select_dtypes(self, include=None):
+                    return self
+            return _DF(data)
+        except ImportError:
+            pass
+
+    raise ImportError(
+        "Reading this file requires pandas+openpyxl. "
+        "Run: pip install pandas openpyxl"
+    )
+
+
+def load_memristor_levels(path, pot_col=None, dep_col=None):
+    """
+    Parse measured P/D conductance data from a CSV or Excel file.
+
+    Negative conductance values (measurement noise floor artefacts) are
+    automatically clipped so only physically valid G > 0 states are used.
 
     Returns
     -------
-    G_off : float  — minimum (fully depressed) conductance
-    G_on  : float  — maximum (fully potentiated) conductance
-    G_raw : ndarray — all unique measured G values (sorted ascending)
+    G_off : float  — minimum conductance (fully depressed / GOFF)
+    G_on  : float  — maximum conductance (fully potentiated / GON)
+    G_raw : ndarray — all unique positive measured G values (sorted ascending)
     """
-    try:
-        import pandas as pd
-    except ImportError:
-        print("[error] pandas required: pip install pandas")
-        return None, None, None
+    df = _read_file_to_df(path)
 
-    df = pd.read_csv(csv_path)
-    print(f"  Memristor CSV  : {csv_path}")
+    print(f"  Memristor file : {path}")
     print(f"  Columns        : {list(df.columns)}")
-    print(f"  Rows           : {len(df)}")
 
-    # Auto-detect column names (common conventions from literature)
-    _pot_keys = ['potentiation', 'pot', 'G_pot', 'Gpot', 'g_pot',
-                 'LTP', 'ltp', 'Set', 'set', 'G_set', 'Gset',
-                 'G_up', 'gup', 'conductance_up', 'Potentiation']
-    _dep_keys = ['depression', 'dep', 'G_dep', 'Gdep', 'g_dep',
-                 'LTD', 'ltd', 'Reset', 'reset', 'G_reset', 'Greset',
-                 'G_down', 'gdown', 'conductance_down', 'Depression']
+    # Case-insensitive auto-detect: match column name lowercased
+    _pot_keys = ['potentiation', 'pot', 'g_pot', 'gpot',
+                 'ltp', 'set', 'g_set', 'gset',
+                 'g_up', 'gup', 'conductance_up']
+    _dep_keys = ['depression', 'dep', 'g_dep', 'gdep',
+                 'ltd', 'reset', 'g_reset', 'greset',
+                 'g_down', 'gdown', 'conductance_down']
+
+    col_lower = {c.lower(): c for c in df.columns}
 
     if pot_col is None:
         for k in _pot_keys:
-            if k in df.columns:
-                pot_col = k
+            if k in col_lower:
+                pot_col = col_lower[k]
                 break
     if dep_col is None:
         for k in _dep_keys:
-            if k in df.columns:
-                dep_col = k
+            if k in col_lower:
+                dep_col = col_lower[k]
                 break
 
-    vals = []
-    if pot_col and pot_col in df.columns:
+    pot_vals, dep_vals = np.array([]), np.array([])
+
+    if pot_col and pot_col in df:
         v = df[pot_col].dropna().values.astype(float)
-        vals.extend(v.tolist())
+        pot_vals = v
         print(f"  Potentiation   : '{pot_col}'  {len(v)} pts  "
               f"[{v.min():.4g}, {v.max():.4g}]")
-    if dep_col and dep_col in df.columns:
+    if dep_col and dep_col in df:
         v = df[dep_col].dropna().values.astype(float)
-        vals.extend(v.tolist())
+        dep_vals = v
         print(f"  Depression     : '{dep_col}'  {len(v)} pts  "
               f"[{v.min():.4g}, {v.max():.4g}]")
 
-    if not vals:
-        # Fallback: all numeric columns
-        num_cols = df.select_dtypes(include='number').columns.tolist()
+    if len(pot_vals) == 0 and len(dep_vals) == 0:
+        num_cols = [c for c in df.columns
+                    if c not in ('S/No.', 'S/No', 'index', 'Index', 'No.')]
         print(f"  [warn] P/D columns not matched. "
-              f"Using all numeric columns: {num_cols}")
-        print(f"  Tip: specify --pot_col and --dep_col explicitly")
-        vals = df[num_cols].values.flatten().tolist()
+              f"Using columns: {num_cols}")
+        print(f"  Tip: pass --pot_col / --dep_col explicitly")
+        all_vals = np.concatenate(
+            [df[c].dropna().values.astype(float) for c in num_cols
+             if c in df.columns])
+    else:
+        all_vals = np.concatenate([pot_vals, dep_vals])
 
-    G_raw = np.unique(np.array(vals, dtype=np.float32))
+    # Clip negative values — physically, conductance G >= 0
+    n_neg = (all_vals < 0).sum()
+    if n_neg > 0:
+        print(f"  Clipping {n_neg} negative values (measurement noise floor)")
+    all_vals = all_vals[all_vals > 0]
+
+    G_raw = np.unique(all_vals.astype(np.float32))
     G_raw = G_raw[np.isfinite(G_raw)]
-    G_off, G_on = float(G_raw.min()), float(G_raw.max())
-    print(f"  G_off (min)    : {G_off:.6g}")
-    print(f"  G_on  (max)    : {G_on:.6g}")
+
+    # Use the depression-curve minimum as GOFF (most physically representative)
+    G_off = float(dep_vals[dep_vals > 0].min()) if len(dep_vals[dep_vals > 0]) else float(G_raw.min())
+    G_on  = float(G_raw.max())
+
+    print(f"  G_off (GOFF)   : {G_off:.4e} S  ({G_off*1e6:.3f} µS)")
+    print(f"  G_on  (GON)    : {G_on:.4e} S  ({G_on*1e6:.3f} µS)")
+    print(f"  Dynamic range  : {G_on/G_off:.1f}×")
     print(f"  Unique levels  : {len(G_raw)}")
     return G_off, G_on, G_raw
 
@@ -299,56 +387,67 @@ class SpikingMLP(nn.Module):
 
 
 # =============================================================================
+# SWformer for Fashion-MNIST
+# =============================================================================
+
+def _make_swformer_fashion(T=4):
+    """
+    SWformer configured for 32×32 single-channel Fashion-MNIST images.
+    Input images are padded from 28×28 → 32×32 before passing in.
+
+    SPS (patch embedding): patch_size=4 → 32/4 = 8×8 feature map
+    After MaxPool stride-2 inside SPS: 4×4  (power-of-2, Haar matrix OK)
+    embed_dims=64, FL_blocks=8: 64/8=8 ✓
+    """
+    return SWformer(
+        img_size_h  = 32,
+        img_size_w  = 32,
+        patch_size  = 4,
+        in_channels = 1,
+        num_classes = 10,
+        embed_dims  = 64,
+        mlp_ratios  = 4,
+        drop_rate   = 0.1,
+        FL_blocks   = 8,
+        depths      = 2,
+        T           = T,
+    )
+
+
+# =============================================================================
 # Training & evaluation
 # =============================================================================
 
-def train_epoch(model, loader, optimizer, criterion, T):
+def _forward(model, X_b, T, is_swformer):
+    """Unified forward for both model types."""
+    if is_swformer:
+        sj_fn.reset_net(model)
+        return model(X_b)        # SWformer handles T internally
+    else:
+        return model(X_b, T)    # SpikingMLP needs T explicitly
+
+
+def train_epoch(model, loader, optimizer, criterion, T, is_swformer=False):
     model.train()
     total_loss = 0.0
     for X_b, y_b in loader:
         X_b, y_b = X_b.to(DEVICE), y_b.to(DEVICE)
         optimizer.zero_grad()
-        loss = criterion(model(X_b, T), y_b)
+        loss = criterion(_forward(model, X_b, T, is_swformer), y_b)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         total_loss += loss.item()
-    return total_loss / len(loader)
-
-
-def train_epoch_qat(model, loader, optimizer, criterion, T, levels_t):
-    """QAT training: quantize weights before each forward pass (STE)."""
-    model.train()
-    total_loss = 0.0
-    for X_b, y_b in loader:
-        X_b, y_b = X_b.to(DEVICE), y_b.to(DEVICE)
-        optimizer.zero_grad()
-
-        # Apply STE quantization to weights (forward only, grad passes through)
-        orig_weights = {}
-        for name, param in model.named_parameters():
-            if 'weight' in name and param.ndim >= 2:
-                orig_weights[name] = param.data.clone()
-                w_q = _quantize_tensor(param.data, levels_t)
-                # STE: use quantized weights in forward, original in backward
-                param.data.copy_(param.data + (w_q - param.data).detach())
-
-        loss = criterion(model(X_b, T), y_b)
-        loss.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        total_loss += loss.item()
-
     return total_loss / len(loader)
 
 
 @torch.no_grad()
-def evaluate(model, loader, T):
+def evaluate(model, loader, T, is_swformer=False):
     model.eval()
     preds, truths = [], []
     for X_b, y_b in loader:
         X_b = X_b.to(DEVICE)
-        preds.extend(model(X_b, T).argmax(1).cpu().tolist())
+        preds.extend(_forward(model, X_b, T, is_swformer).argmax(1).cpu().tolist())
         truths.extend(y_b.tolist())
     acc   = accuracy_score(truths, preds)
     kappa = cohen_kappa_score(truths, preds)
@@ -383,19 +482,17 @@ def append_csv(path, phase, epoch, loss, acc, kappa, quant_str, n_levels):
 # =============================================================================
 
 def main(args):
-    global N_HIDDEN, T_STEPS, EPOCHS, FT_EPOCHS, BATCH_SIZE
-    global LR_START, LR_END, N_BITS, SAVE_EVERY, TARGET_ACC
+    global N_HIDDEN, T_STEPS, EPOCHS, BATCH_SIZE
+    global LR_START, LR_END, N_BITS, SAVE_EVERY
 
     N_HIDDEN   = args.hidden
     T_STEPS    = args.T
     EPOCHS     = args.epochs
-    FT_EPOCHS  = args.ft_epochs
     BATCH_SIZE = args.batch_size
     LR_START   = args.lr
     LR_END     = args.lr_end
     N_BITS     = args.n_bits
     SAVE_EVERY = args.save_every
-    TARGET_ACC = args.target_acc
 
     SEP = "=" * 62
     print(f"\n{SEP}")
@@ -403,7 +500,7 @@ def main(args):
     print(f"  Device      : {DEVICE}")
     print(f"  Architecture: 784 → {N_HIDDEN} → 10  (T={T_STEPS} steps)")
     print(f"  Epochs      : {EPOCHS}  LR: {LR_START} → {LR_END}")
-    print(f"  Batch       : {BATCH_SIZE}   Target acc: {TARGET_ACC:.0%}")
+    print(f"  Batch       : {BATCH_SIZE}")
     print(f"{SEP}\n")
 
     # ── Memristor conductance levels ─────────────────────────────────────────
@@ -430,146 +527,125 @@ def main(args):
               f"({len(levels)} levels).")
 
     n_levels = len(levels)
-    levels_t = torch.from_numpy(levels).to(DEVICE)
     print(f"  Levels: {n_levels}  range [{levels.min():.4g}, {levels.max():.4g}]\n")
 
     if args.save:
         init_csv(args.save)
 
-    # ── Fashion-MNIST dataset ─────────────────────────────────────────────────
-    tf_train = transforms.Compose([
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),       # -> [0, 1]
-    ])
-    tf_test = transforms.ToTensor()
-
-    train_ds = datasets.FashionMNIST(
-        root="./data", train=True,  download=True, transform=tf_train)
-    test_ds  = datasets.FashionMNIST(
-        root="./data", train=False, download=True, transform=tf_test)
-
+    # ── Fashion-MNIST datasets ────────────────────────────────────────────────
+    # SNN: 28×28 as-is  |  SWformer: padded to 32×32 (power-of-2 requirement)
     n_workers = min(4, os.cpu_count() or 1)
-    train_loader = DataLoader(train_ds, BATCH_SIZE, shuffle=True,
-                              num_workers=n_workers, pin_memory=True)
-    test_loader  = DataLoader(test_ds,  BATCH_SIZE, shuffle=False,
-                              num_workers=n_workers, pin_memory=True)
-    print(f"Dataset: {len(train_ds):,} train / {len(test_ds):,} test\n")
 
-    # ── Model ─────────────────────────────────────────────────────────────────
-    model = SpikingMLP(n_hidden=N_HIDDEN).to(DEVICE)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"Parameters: {n_params:,}\n")
+    def _make_loaders(pad_to_32=False):
+        pad = [transforms.Pad(2)] if pad_to_32 else []
+        tf_tr = transforms.Compose(pad + [transforms.RandomHorizontalFlip(),
+                                          transforms.ToTensor()])
+        tf_te = transforms.Compose(pad + [transforms.ToTensor()])
+        tr_ds = datasets.FashionMNIST("./data", train=True,  download=True, transform=tf_tr)
+        te_ds = datasets.FashionMNIST("./data", train=False, download=True, transform=tf_te)
+        tr_ld = DataLoader(tr_ds, BATCH_SIZE, shuffle=True,
+                           num_workers=n_workers, pin_memory=True)
+        te_ld = DataLoader(te_ds, BATCH_SIZE, shuffle=False,
+                           num_workers=n_workers, pin_memory=True)
+        return tr_ld, te_ld
 
-    # Exponential LR decay (Paper 2, Eq. 9-10)
-    # η_i = η_start * γ^i,  γ = (η_end/η_start)^(1/epochs)
-    gamma = (LR_END / LR_START) ** (1.0 / EPOCHS)
-    optimizer = optim.Adam(
-        model.parameters(), lr=LR_START,
-        betas=(0.9, 0.9), eps=1e-8, weight_decay=1e-4)   # Paper 2 betas
-    scheduler = optim.lr_scheduler.ExponentialLR(optimizer, gamma=gamma)
+    # Pre-download data
+    datasets.FashionMNIST("./data", train=True,  download=True)
+    datasets.FashionMNIST("./data", train=False, download=True)
+    print(f"Dataset: 60,000 train / 10,000 test\n")
+
+    # ── Decide which models to run ────────────────────────────────────────────
+    run_models = []
+    if args.model in ("snn", "both"):
+        run_models.append("snn")
+    if args.model in ("swformer", "both"):
+        if SWF_OK:
+            run_models.append("swformer")
+        else:
+            print("[warn] SWformer not available — skipping.")
+
     criterion = nn.CrossEntropyLoss()
+    all_results = {}
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Phase 1: SNN training (floating-point)
-    # ─────────────────────────────────────────────────────────────────────────
-    print("─── Phase 1: SNN Training (floating-point) ──────────────────────")
-    best_acc = 0.0
-    best_path = "_best_snn_fp.pth"
+    for model_name in run_models:
+        is_swf = model_name == "swformer"
+        print(f"\n{'='*62}")
+        print(f"  Model: {model_name.upper()}")
+        print(f"{'='*62}")
 
-    for epoch in range(1, EPOCHS + 1):
-        loss = train_epoch(model, train_loader, optimizer, criterion, T_STEPS)
-        scheduler.step()
+        train_loader, test_loader = _make_loaders(pad_to_32=is_swf)
 
-        if epoch % SAVE_EVERY == 0 or epoch == EPOCHS:
-            acc, kap = evaluate(model, test_loader, T_STEPS)
-            lr_now  = scheduler.get_last_lr()[0]
-            print(f"  ep {epoch:3d}/{EPOCHS}  loss={loss:.4f}  "
-                  f"acc={acc:.4f} ({acc*100:.1f}%)  kappa={kap:.4f}  "
-                  f"lr={lr_now:.2e}")
-            if args.save:
-                append_csv(args.save, "fp_train", epoch, loss,
-                           acc, kap, "float32", n_levels)
-            if acc > best_acc:
-                best_acc = acc
-                torch.save(model.state_dict(), best_path)
+        if is_swf:
+            model = _make_swformer_fashion(T=T_STEPS).to(DEVICE)
+        else:
+            model = SpikingMLP(n_hidden=N_HIDDEN).to(DEVICE)
 
-    print(f"\n  Best floating-point accuracy : {best_acc:.4f} ({best_acc*100:.2f}%)")
+        n_params = sum(p.numel() for p in model.parameters())
+        print(f"  Parameters: {n_params:,}\n")
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Phase 2: Post-training quantization (Paper 2, Eq. 11-12)
-    # ─────────────────────────────────────────────────────────────────────────
-    print("\n─── Phase 2: Post-Training Quantization ─────────────────────────")
-    model.load_state_dict(torch.load(best_path, weights_only=True))
-    model = quantize_model(model, levels)
-
-    acc_q, kap_q = evaluate(model, test_loader, T_STEPS)
-    print(f"  Quantized accuracy : {acc_q:.4f} ({acc_q*100:.2f}%)")
-    print(f"  Accuracy drop      : {(best_acc - acc_q)*100:.2f}%")
-    if args.save:
-        append_csv(args.save, "post_quant", EPOCHS, 0.0,
-                   acc_q, kap_q, quant_label, n_levels)
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # Phase 3: QAT fine-tuning (only if quantized accuracy < target)
-    # ─────────────────────────────────────────────────────────────────────────
-    acc_final = acc_q
-    if FT_EPOCHS > 0 and acc_q < TARGET_ACC:
-        print(f"\n─── Phase 3: QAT Fine-tuning ({FT_EPOCHS} epochs) ───────────────────")
-        print(f"  (triggered because {acc_q:.4f} < target {TARGET_ACC:.2f})")
-
-        ft_opt   = optim.Adam(
-            model.parameters(), lr=LR_START / 10,
+        gamma = (LR_END / LR_START) ** (1.0 / EPOCHS)
+        optimizer = optim.Adam(
+            model.parameters(), lr=LR_START,
             betas=(0.9, 0.9), eps=1e-8, weight_decay=1e-4)
-        ft_gamma = (LR_END / (LR_START / 10)) ** (1.0 / FT_EPOCHS)
-        ft_sch   = optim.lr_scheduler.ExponentialLR(ft_opt, gamma=ft_gamma)
+        scheduler = optim.lr_scheduler.ExponentialLR(optimizer, gamma=gamma)
 
-        best_qat_acc = acc_q
-        for ep in range(1, FT_EPOCHS + 1):
-            loss = train_epoch_qat(
-                model, train_loader, ft_opt, criterion, T_STEPS, levels_t)
-            ft_sch.step()
+        # ── Phase 1: Train ────────────────────────────────────────────────────
+        print(f"─── Phase 1: Training (floating-point) ──────────────────────")
+        best_acc = 0.0
+        best_path = f"_best_{model_name}_fp.pth"
 
-            if ep % SAVE_EVERY == 0 or ep == FT_EPOCHS:
-                acc_ft, kap_ft = evaluate(model, test_loader, T_STEPS)
-                print(f"  ft ep {ep:3d}/{FT_EPOCHS}  loss={loss:.4f}  "
-                      f"acc={acc_ft:.4f} ({acc_ft*100:.1f}%)  kappa={kap_ft:.4f}")
+        for epoch in range(1, EPOCHS + 1):
+            loss = train_epoch(model, train_loader, optimizer, criterion,
+                               T_STEPS, is_swformer=is_swf)
+            scheduler.step()
+
+            if epoch % SAVE_EVERY == 0 or epoch == EPOCHS:
+                acc, kap = evaluate(model, test_loader, T_STEPS, is_swformer=is_swf)
+                lr_now = scheduler.get_last_lr()[0]
+                print(f"  ep {epoch:3d}/{EPOCHS}  loss={loss:.4f}  "
+                      f"acc={acc:.4f} ({acc*100:.1f}%)  kappa={kap:.4f}  "
+                      f"lr={lr_now:.2e}")
                 if args.save:
-                    append_csv(args.save, "qat_finetune", ep, loss,
-                               acc_ft, kap_ft, quant_label, n_levels)
-                if acc_ft > best_qat_acc:
-                    best_qat_acc = acc_ft
-                    torch.save(model.state_dict(), "_best_snn_qat.pth")
+                    append_csv(args.save, f"{model_name}_fp_train", epoch, loss,
+                               acc, kap, "float32", n_levels)
+                if acc > best_acc:
+                    best_acc = acc
+                    torch.save(model.state_dict(), best_path)
 
-        # Re-quantize after QAT
-        if os.path.exists("_best_snn_qat.pth"):
-            model.load_state_dict(
-                torch.load("_best_snn_qat.pth", weights_only=True))
+        print(f"\n  Best floating-point accuracy: {best_acc:.4f} ({best_acc*100:.2f}%)")
+
+        # ── Phase 2: Post-training quantization ───────────────────────────────
+        print(f"\n─── Phase 2: Memristor Quantization ─────────────────────────")
+        model.load_state_dict(torch.load(best_path, weights_only=True))
         model = quantize_model(model, levels)
-        acc_final, kap_final = evaluate(model, test_loader, T_STEPS)
-        print(f"\n  Final QAT quantized accuracy: {acc_final:.4f} "
-              f"({acc_final*100:.2f}%)")
+
+        acc_q, kap_q = evaluate(model, test_loader, T_STEPS, is_swformer=is_swf)
+        print(f"  Quantized accuracy : {acc_q:.4f} ({acc_q*100:.2f}%)")
+        print(f"  Accuracy drop      : {(best_acc - acc_q)*100:.2f}%")
         if args.save:
-            append_csv(args.save, "qat_final", FT_EPOCHS, 0.0,
-                       acc_final, kap_final, quant_label, n_levels)
+            append_csv(args.save, f"{model_name}_post_quant", EPOCHS, 0.0,
+                       acc_q, kap_q, quant_label, n_levels)
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Summary
-    # ─────────────────────────────────────────────────────────────────────────
+        torch.save(model.state_dict(), f"final_{model_name}_quantized.pth")
+        all_results[model_name] = (best_acc, acc_q)
+
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # ── Final summary ─────────────────────────────────────────────────────────
     print(f"\n{SEP}")
-    print(f"  SUMMARY")
-    print(f"  Floating-point (best) : {best_acc:.4f}  ({best_acc*100:.2f}%)")
-    print(f"  After quantization    : {acc_final:.4f}  ({acc_final*100:.2f}%)")
-    print(f"  Quantization scheme   : {quant_label}  ({n_levels} levels)")
+    print(f"  FINAL SUMMARY")
+    print(f"  Quantization: {quant_label}  ({n_levels} levels)")
     if args.memristor:
-        print(f"  Memristor data file   : {args.memristor}")
+        print(f"  Memristor file: {args.memristor}")
+    print(f"  {'Model':<12} {'FP accuracy':>12} {'Quantized':>12} {'Drop':>8}")
+    print(f"  {'-'*48}")
+    for mname, (fp, q) in all_results.items():
+        print(f"  {mname:<12} {fp*100:>11.2f}% {q*100:>11.2f}% {(fp-q)*100:>7.2f}%")
     if args.save:
-        print(f"  Results saved to      : {args.save}")
-    print(f"  Target achieved?      : {'YES' if acc_final >= TARGET_ACC else 'NO'}")
+        print(f"  Results saved to: {args.save}")
     print(f"{SEP}\n")
-
-    # Save final quantized model
-    torch.save(model.state_dict(), "final_snn_quantized.pth")
-    print("Model saved to: final_snn_quantized.pth")
 
 
 # =============================================================================
@@ -581,17 +657,23 @@ def _parse_args():
         description="Fashion-MNIST SNN + memristor-aware quantization",
         formatter_class=argparse.RawTextHelpFormatter,
     )
-    # Architecture
+    # Model selection
+    p.add_argument("--model", choices=["snn", "swformer", "both"], default="both",
+                   help="Which model(s) to train and quantize (default: both)")
+    # SNN architecture
     p.add_argument("--hidden", type=int, default=800,
-                   help="Hidden layer size (default: 800, Paper 2)")
+                   help="SpikingMLP hidden layer size (default: 800, Paper 2)")
     p.add_argument("--T", type=int, default=16,
-                   help="SNN time steps for rate coding (default: 16)")
+                   help="SNN time steps (default: 16)")
     p.add_argument("--dropout", type=float, default=0.25)
     p.add_argument("--tau", type=float, default=5.0,
                    help="LIF membrane time constant (default: 5.0)")
     # Memristor
-    p.add_argument("--memristor", type=str, default=None, metavar="CSV",
-                   help="Path to measured P/D conductance CSV")
+    p.add_argument("--memristor", type=str,
+                   default="ALL potentiation and depression data-NMC.xlsx",
+                   metavar="FILE",
+                   help="Path to measured P/D conductance CSV or Excel file\n"
+                        "(default: ALL potentiation and depression data-NMC.xlsx)")
     p.add_argument("--pot_col", type=str, default=None,
                    help="CSV column name for potentiation curve (auto-detected)")
     p.add_argument("--dep_col", type=str, default=None,
@@ -603,16 +685,12 @@ def _parse_args():
                    help="Use uniform G_off..G_on levels even when measured "
                         "P/D data is available (Paper 2 Eq.11 mode)")
     # Training
-    p.add_argument("--epochs", type=int, default=50)
-    p.add_argument("--ft_epochs", type=int, default=20,
-                   help="QAT fine-tune epochs if quantized acc < target (0 to disable)")
+    p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--batch_size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3,
                    help="Initial LR (default: 1e-3, Paper 2)")
     p.add_argument("--lr_end", type=float, default=1e-6,
                    help="Final LR after exponential decay (default: 1e-6, Paper 2)")
-    p.add_argument("--target_acc", type=float, default=0.90,
-                   help="QAT fine-tuning triggered if quantized acc < this (default: 0.90)")
     p.add_argument("--save_every", type=int, default=5)
     # Output
     p.add_argument("--save", type=str, default=None, metavar="CSV",
